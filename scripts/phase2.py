@@ -1,0 +1,132 @@
+"""Phase 2 (no new model calls): weighted conformal prediction under covariate shift (2d).
+
+Calibrate on S3, evaluate on S4, as in the paper, but re-weight the S3 calibration scores by
+the estimated likelihood ratio w(x) = P(S4 | x) / P(S3 | x) * n_S3 / n_S4 (Tibshirani et al. 2019).
+Covariates: log character length and log(1 + branch count), the complexity proxy used for
+matching (`vulndetect.data.matching.complexity_proxy`). The ratio comes from a logistic
+domain classifier fitted on the covariates of S3 and S4 (labels are not used).
+
+Usage:  .venv/bin/python scripts/phase2.py
+Writes data/results/phase2_metrics.json and reports/phase2.md.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+from vulndetect.calibrate.conformal import (
+    MondrianConformal,
+    SplitConformal,
+    WeightedSplitConformal,
+    conformal_report,
+)
+from vulndetect.data.matching import complexity_proxy
+from vulndetect.eval.stats import smd
+
+ROOT = Path(__file__).resolve().parents[1]
+R = ROOT / "data/results"
+P = ROOT / "data/processed/primevul"
+ALPHA = 0.10
+MODELS = {"qwen2.5-coder-3b": "pilot-local", "phi-4-mini": "phi-4-mini", "qwen3-4b": "qwen3-4b",
+          "qwen2.5-coder-7b": "qwen2.5-coder-7b"}
+NAMES = {"qwen2.5-coder-3b": "Qwen2.5-Coder-3B", "phi-4-mini": "Phi-4-mini",
+         "qwen3-4b": "Qwen3-4B-2507", "qwen2.5-coder-7b": "Qwen2.5-Coder-7B"}
+SIGNALS = {"verbalized": "p_verbalized", "logprob": "p_logprob", "selfcons": "p_selfcons"}
+SIG_NAMES = {"verbalized": "Verbalized", "logprob": "Logprob", "selfcons": "Self-consistency"}
+
+
+def code_of() -> dict[str, str]:
+    out = {}
+    for split in ("valid", "test_paired"):
+        for line in open(P / f"{split}.jsonl"):
+            d = json.loads(line)
+            out[d["id"]] = d["code"]
+    return out
+
+
+def feats(code: str) -> list[float]:
+    return [math.log1p(len(code)), math.log1p(complexity_proxy(code))]
+
+
+def main():
+    code = code_of()
+    load = lambda f: [json.loads(line) for line in open(f)]
+    # S3/S4 functions are the same for every model; fit the domain classifier once on the 3B's slices.
+    cal_ids = [r["sample_id"] for r in load(R / "studyA_pilot-local_calib.jsonl") if not r["skipped"]]
+    ev_ids = [r["sample_id"] for r in load(R / "studyA_pilot-local_eval.jsonl") if not r["skipped"]]
+    Xc, Xe = np.array([feats(code[i]) for i in cal_ids]), np.array([feats(code[i]) for i in ev_ids])
+    clf = LogisticRegression().fit(np.r_[Xc, Xe], np.r_[np.zeros(len(Xc)), np.ones(len(Xe))])
+
+    def weight(ids):
+        p = clf.predict_proba(np.array([feats(code[i]) for i in ids]))[:, 1]
+        return p / (1 - p) * len(Xc) / len(Xe)
+
+    out = {"alpha": ALPHA, "covariates": ["log1p(chars)", "log1p(branch count)"],
+           "shift": {"smd_log_len": smd(Xe[:, 0], Xc[:, 0]), "smd_log_cx": smd(Xe[:, 1], Xc[:, 1]),
+                     "median_chars_S3": float(np.median(np.expm1(Xc[:, 0]))),
+                     "median_chars_S4": float(np.median(np.expm1(Xe[:, 0])))},
+           "models": {}}
+    wc = weight(cal_ids)
+    out["shift"]["weight_range_cal"] = [float(wc.min()), float(wc.max())]
+    out["shift"]["effective_n_cal"] = float(wc.sum() ** 2 / (wc ** 2).sum())
+    for m, sa in MODELS.items():
+        cal = [r for r in load(R / f"studyA_{sa}_calib.jsonl") if not r["skipped"]]
+        ev = [r for r in load(R / f"studyA_{sa}_eval.jsonl") if not r["skipped"]]
+        e = out["models"][m] = {}
+        for sig, attr in SIGNALS.items():
+            c = [r for r in cal if r[attr] is not None]
+            t = [r for r in ev if r[attr] is not None]
+            pc, yc = np.array([r[attr] for r in c]), np.array([r["label"] for r in c])
+            pe, ye = np.array([r[attr] for r in t]), np.array([r["label"] for r in t])
+            w_c, w_t = weight([r["sample_id"] for r in c]), weight([r["sample_id"] for r in t])
+            res = {}
+            for name, sets in (
+                ("split", SplitConformal(ALPHA).fit(pc, yc).predict_sets(pe)),
+                ("mondrian", MondrianConformal(ALPHA).fit(pc, yc).predict_sets(pe)),
+                ("weighted", WeightedSplitConformal(ALPHA).fit(pc, yc, w_c).predict_sets(pe, w_t)),
+                ("weighted_mondrian", WeightedSplitConformal(ALPHA, mondrian=True).fit(pc, yc, w_c).predict_sets(pe, w_t)),
+            ):
+                rep = conformal_report(sets, ye, ALPHA)
+                res[name] = {"cov": rep.coverage, "size": rep.avg_set_size, "abstain": rep.abstain_rate}
+            e[sig] = {"n_cal": len(c), "n_test": len(t), **res}
+    (R / "phase2_metrics.json").write_text(json.dumps(out, indent=1))
+    (ROOT / "reports/phase2.md").write_text(render(out))
+    print("-> data/results/phase2_metrics.json, reports/phase2.md")
+
+
+def render(o) -> str:
+    pct = lambda x: f"{100 * x:.1f}%"
+    s = o["shift"]
+    L = ["# Phase 2 — confidence study", "",
+         "Generated by `.venv/bin/python scripts/phase2.py` (no model calls). Raw numbers: `data/results/phase2_metrics.json`.", "",
+         "## Status of the Phase 2 items", "",
+         "| Item | Status |", "|---|---|",
+         "| 2a Self-consistency (k = 5, T = 0.7, seeds 1000 + j) for Phi-4-mini, Qwen3-4B-2507, Qwen2.5-Coder-7B on S3 and S4 | **Done before this phase** (finished 17 Nov 2026; `studyA_<model>_{calib,eval}.jsonl`, paper Table 15) |",
+         "| 2b P(VULNERABLE) read from the verdict prompt itself | **Not done.** The cached verdict calls were made with `logprobs=false`, so this needs new model calls. Not run, by decision (no re-runs). |",
+         "| 2c Enlarged S3 and evaluation slice (n ≥ 400) for the 3B | **Not done.** Needs new model calls; not run, by decision. |",
+         "| 2d Weighted conformal prediction (length and complexity covariates) | **Done**, below. |", "",
+         "## 2d. Weighted conformal prediction, S3 → S4", "",
+         f"Covariates: {', '.join(o['covariates'])}. Covariate shift between the slices: SMD of log length "
+         f"{s['smd_log_len']:+.2f}, of log branch count {s['smd_log_cx']:+.2f} (median {s['median_chars_S3']:.0f} characters on S3 versus "
+         f"{s['median_chars_S4']:.0f} on S4). Calibration weights range from {s['weight_range_cal'][0]:.2f} to {s['weight_range_cal'][1]:.2f}; "
+         f"the effective calibration sample size is {s['effective_n_cal']:.0f}.", "",
+         "| Model | Signal | n cal → test | Split: cov / abstain | Weighted: cov / abstain | Mondrian: cov / abstain | Weighted Mondrian: cov / abstain |",
+         "|---|---|---|---|---|---|---|"]
+    for m, e in o["models"].items():
+        for sig, r in e.items():
+            f = lambda k: f"{pct(r[k]['cov'])} / {pct(r[k]['abstain'])}"
+            L.append(f"| {NAMES[m]} | {SIG_NAMES[sig]} | {r['n_cal']} → {r['n_test']} | {f('split')} | {f('weighted')} | "
+                     f"{f('mondrian')} | {f('weighted_mondrian')} |")
+    L += ["", "Weighting only corrects shift that the covariates explain. The S3 → S4 shift is mainly a change in what the "
+          "label depends on (a function versus its own patch), which length and complexity cannot capture. Read the table "
+          "with that in mind, together with the caveat in `reports/phase1.md` that S3's safe half is one commit."]
+    return "\n".join(L) + "\n"
+
+
+if __name__ == "__main__":
+    main()

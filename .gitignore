@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Project data + caches (never commit raw datasets or cached model responses)
+/data/
+*.sqlite
+*.sqlite-journal
+
+# Secrets
+.env

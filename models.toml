@@ -1,0 +1,121 @@
+# Model roster. Add a model = add a [[model]] table. No code change needed.
+#
+# Fields:
+#   name      : our stable handle used everywhere (results, cache, CLI --models)
+#   backend   : "openai_compat" (LM Studio / vLLM / OpenAI / DeepSeek) | "anthropic" (stubbed)
+#   model     : the id the backend expects (LM Studio's loaded-model id)
+#   base_url  : OpenAI-compatible endpoint; omit for cloud defaults
+#   api_key_env : env var holding the key; LM Studio ignores the key ("lm-studio")
+#   has_logprobs : whether this backend returns token logprobs (Claude = false)
+#   enabled   : include in default runs
+
+# --- Local LM Studio (this round) --------------------------------------------
+# NOTE: `model` must match the id LM Studio reports at GET /v1/models.
+#       Check with:  curl -s localhost:1234/v1/models | python3 -m json.tool
+#       Adjust the strings below to the exact ids of your loaded models.
+
+[[model]]
+name = "qwen2.5-coder-3b"
+backend = "openai_compat"
+model = "qwen2.5-coder-3b-instruct"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = true
+
+[[model]]
+name = "starcoder2-3b"
+backend = "openai_compat"
+model = "starcoder2-3b"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = true
+
+# --- Pilot: an already-local model, to validate the pipeline + measure timing.
+#     Weak detector (general chat model), NOT for real results. Used via `-m pilot-local`.
+[[model]]
+name = "pilot-local"
+backend = "openai_compat"
+model = "qwen2.5-coder-3b-instruct-mlx"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = false
+
+# --- Cloud (deferred; wire in later builds) ----------------------------------
+# [[model]]
+# name = "gpt"
+# backend = "openai_compat"
+# model = "gpt-4.1"
+# api_key_env = "OPENAI_API_KEY"
+# has_logprobs = true
+# enabled = false
+#
+# [[model]]
+# name = "deepseek"
+# backend = "openai_compat"
+# model = "deepseek-chat"
+# base_url = "https://api.deepseek.com/v1"
+# api_key_env = "DEEPSEEK_API_KEY"
+# has_logprobs = true
+# enabled = false
+#
+# [[model]]
+# name = "claude"
+# backend = "anthropic"        # no logprobs -> self-consistency / verbalized only
+# model = "claude-sonnet-5"
+# api_key_env = "ANTHROPIC_API_KEY"
+# has_logprobs = false
+# enabled = false
+
+# --- Round 2 (2026-10-09): 4B and 7B open models, MLX 4-bit via LM Studio -----
+# All instruction-tuned, non-thinking. Load with: lms load <model> -c 8192
+[[model]]
+name = "qwen2.5-coder-7b"
+backend = "openai_compat"
+model = "qwen2.5-coder-7b-instruct-mlx"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = false
+
+[[model]]
+name = "qwen3-4b"
+backend = "openai_compat"
+model = "qwen/qwen3-4b-2507"          # Qwen3-4B-Instruct-2507 (no thinking mode)
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = false
+
+[[model]]
+name = "phi-4-mini"
+backend = "openai_compat"
+model = "phi-4-mini-instruct"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = false
+
+# Deferred: GGUF build is ~3x slower (30-60 s/call) and often hits the 512-token cap.
+[[model]]
+name = "deepseek-coder-6.7b"
+backend = "openai_compat"
+model = "deepseek-coder-6.7b-instruct"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = false
+
+# Excluded: Gemma-4-E4B reasons in plain text before answering even with thinking
+# disabled (empty-thought template via raw completions); exhausts 512 tokens with
+# no verdict and its first token is never Yes/No. Kept for the record.
+[[model]]
+name = "gemma-4-e4b"
+backend = "openai_compat"
+model = "google/gemma-4-e4b"
+base_url = "http://localhost:1234/v1"
+api_key_env = "LMSTUDIO_API_KEY"
+has_logprobs = true
+enabled = false
